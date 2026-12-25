@@ -1,0 +1,7 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Yu-Chia Kan.
+ * Author: Yu-Chia Kan <mail@raspberrykan.dev>
+ */
+
+#include "meson-gxl-u-boot.dtsi"
