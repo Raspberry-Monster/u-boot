@@ -47,20 +47,10 @@
 
 static ulong timeout_ms = TIMEOUT;
 static int timeout_count_max = (CONFIG_NET_RETRY_COUNT * 2);
+static ulong request_timeout_ms;
+static int request_timeout_count_max;
 static ulong time_start;   /* Record time we started tftp */
 static struct in6_addr tftp_remote_ip6;
-
-/*
- * These globals govern the timeout behavior when attempting a connection to a
- * TFTP server. tftp_timeout_ms specifies the number of milliseconds to
- * wait for the server to respond to initial connection. Second global,
- * tftp_timeout_count_max, gives the number of such connection retries.
- * tftp_timeout_count_max must be non-negative and tftp_timeout_ms must be
- * positive. The globals are meant to be set (and restored) by code needing
- * non-standard timeout behavior when initiating a TFTP transfer.
- */
-ulong tftp_timeout_ms = TIMEOUT;
-int tftp_timeout_count_max = (CONFIG_NET_RETRY_COUNT * 2);
 
 enum {
 	TFTP_ERR_UNDEFINED           = 0,
@@ -462,13 +452,7 @@ static void tftp_handler(uchar *pkt, unsigned dest, struct in_addr sip,
 	__be16 *s;
 	int i;
 	u16 timeout_val_rcvd;
-
-	if (dest != tftp_our_port) {
-			return;
-	}
-	if (tftp_state != STATE_SEND_RRQ && src != tftp_remote_port &&
-	    tftp_state != STATE_RECV_WRQ && tftp_state != STATE_SEND_WRQ)
-		return;
+	u16 rx_block;
 
 	if (len < 2)
 		return;
@@ -477,6 +461,26 @@ static void tftp_handler(uchar *pkt, unsigned dest, struct in_addr sip,
 	s = (__be16 *)pkt;
 	proto = *s++;
 	pkt = (uchar *)s;
+	if (tftp_state == STATE_RECV_WRQ) {
+		if (tftp_our_port == WELL_KNOWN_PORT) {
+			if (dest != WELL_KNOWN_PORT || ntohs(proto) != TFTP_WRQ)
+				return;
+		} else {
+			if (sip.s_addr != tftp_remote_ip.s_addr ||
+			    src != tftp_remote_port)
+				return;
+			if (dest != tftp_our_port &&
+			    (dest != WELL_KNOWN_PORT || ntohs(proto) != TFTP_WRQ))
+				return;
+		}
+	} else {
+		if (dest != tftp_our_port)
+			return;
+		if (tftp_state != STATE_SEND_RRQ &&
+		    src != tftp_remote_port && tftp_state != STATE_SEND_WRQ)
+			return;
+	}
+
 	switch (ntohs(proto)) {
 	case TFTP_RRQ:
 		break;
@@ -521,13 +525,26 @@ static void tftp_handler(uchar *pkt, unsigned dest, struct in_addr sip,
 		debug("Got WRQ\n");
 		tftp_remote_ip = sip;
 		tftp_remote_port = src;
-		tftp_our_port = 1024 + (get_timer(0) % 3072);
+		if (tftp_our_port == WELL_KNOWN_PORT)
+			tftp_our_port = 1024 + (get_timer(0) % 3072);
+		timeout_count = 0;
+		net_set_timeout_handler(timeout_ms, tftp_timeout_handler);
 		new_transfer();
+		time_start = get_timer(0);
 		tftp_send(); /* Send ACK(0) */
 		break;
 #endif
 
-	case TFTP_OACK:
+	case TFTP_OACK: {
+		bool first_oack = tftp_state == STATE_SEND_RRQ;
+
+		/*
+		 * RFC 2347 makes every option name and value a NUL terminated
+		 * string, so a well-formed OACK always ends in a NUL. Checking
+		 * that once keeps the option parsing below in bounds.
+		 */
+		if (!len || pkt[len - 1] != '\0')
+			return;
 		debug("Got OACK: ");
 		for (i = 0; i < len; i++) {
 			if (pkt[i] == '\0')
@@ -583,6 +600,10 @@ static void tftp_handler(uchar *pkt, unsigned dest, struct in_addr sip,
 		}
 
 		tftp_next_ack = tftp_windowsize;
+		if (first_oack && tftp_state == STATE_OACK) {
+			timeout_count = 0;
+			net_set_timeout_handler(timeout_ms, tftp_timeout_handler);
+		}
 
 #ifdef CMD_TFTPPUT
 		if (tftp_put_active && tftp_state == STATE_OACK) {
@@ -593,22 +614,23 @@ static void tftp_handler(uchar *pkt, unsigned dest, struct in_addr sip,
 #endif
 		tftp_send(); /* Send ACK or first data block */
 		break;
+	}
 	case TFTP_DATA:
 		if (len < 2)
 			return;
 		len -= 2;
 
-		if (ntohs(*(__be16 *)pkt) != (ushort)(tftp_cur_block + 1)) {
+		rx_block = ntohs(*(__be16 *)pkt);
+		if (rx_block != (u16)(tftp_cur_block + 1)) {
 			debug("Received unexpected block: %d, expected: %d\n",
-			      ntohs(*(__be16 *)pkt),
-			      (ushort)(tftp_cur_block + 1));
+			      rx_block, (u16)(tftp_cur_block + 1));
 			/*
 			 * Only ACK if the block count received is greater than
 			 * the expected block count, otherwise skip ACK.
 			 * (required to properly handle the server retransmitting
 			 *  the window)
 			 */
-			if ((ushort)(tftp_cur_block + 1) - (short)(ntohs(*(__be16 *)pkt)) > 0)
+			if ((s16)(rx_block - (u16)(tftp_cur_block + 1)) < 0)
 				break;
 			/*
 			 * If one packet is dropped most likely
@@ -657,7 +679,6 @@ static void tftp_handler(uchar *pkt, unsigned dest, struct in_addr sip,
 
 		update_block_number();
 		tftp_prev_block = tftp_cur_block;
-		timeout_count_max = tftp_timeout_count_max;
 		net_set_timeout_handler(timeout_ms, tftp_timeout_handler);
 
 		if (store_block(tftp_cur_block, pkt + 2, len)) {
@@ -710,11 +731,15 @@ static void tftp_handler(uchar *pkt, unsigned dest, struct in_addr sip,
 
 static void tftp_timeout_handler(void)
 {
-	if (++timeout_count > timeout_count_max) {
+	bool request = tftp_state == STATE_SEND_RRQ;
+	int max_retries = request ? request_timeout_count_max : timeout_count_max;
+	ulong msecs = request ? request_timeout_ms : timeout_ms;
+
+	if (++timeout_count > max_retries) {
 		restart("Retry count exceeded");
 	} else {
 		puts("T ");
-		net_set_timeout_handler(timeout_ms, tftp_timeout_handler);
+		net_set_timeout_handler(msecs, tftp_timeout_handler);
 		if (tftp_state != STATE_RECV_WRQ)
 			tftp_send();
 	}
@@ -766,7 +791,11 @@ static void sanitize_tftp_block_size_option(enum proto_t protocol)
 
 void tftp_start(enum proto_t protocol)
 {
+	const struct tftp_request_timeout *request = tftp_get_request_timeout();
 	__maybe_unused char *ep;             /* Environment pointer */
+
+	timeout_ms = TIMEOUT;
+	timeout_count_max = CONFIG_NET_RETRY_COUNT * 2;
 
 	if (saved_tftp_block_size_option) {
 		tftp_block_size_option = saved_tftp_block_size_option;
@@ -800,16 +829,22 @@ void tftp_start(enum proto_t protocol)
 
 		ep = env_get("tftptimeoutcountmax");
 		if (ep != NULL)
-			tftp_timeout_count_max = simple_strtol(ep, NULL, 10);
+			timeout_count_max = simple_strtol(ep, NULL, 10);
 
-		if (tftp_timeout_count_max < 0) {
+		if (timeout_count_max < 0) {
 			printf("TFTP timeout count max (%d ms) negative, set to 0\n",
-			       tftp_timeout_count_max);
-			tftp_timeout_count_max = 0;
+			       timeout_count_max);
+			timeout_count_max = 0;
 		}
 	}
 
 	sanitize_tftp_block_size_option(protocol);
+	request_timeout_ms = timeout_ms;
+	request_timeout_count_max = timeout_count_max;
+	if (protocol == TFTPGET && request) {
+		request_timeout_ms = request->msecs;
+		request_timeout_count_max = request->max_retries;
+	}
 
 	debug("TFTP blocksize = %i, TFTP windowsize = %d timeout = %ld ms\n",
 	      tftp_block_size_option, tftp_window_size_option, timeout_ms);
@@ -913,9 +948,8 @@ void tftp_start(enum proto_t protocol)
 	}
 
 	time_start = get_timer(0);
-	timeout_count_max = tftp_timeout_count_max;
 
-	net_set_timeout_handler(timeout_ms, tftp_timeout_handler);
+	net_set_timeout_handler(request_timeout_ms, tftp_timeout_handler);
 	net_set_udp_handler(tftp_handler);
 #ifdef CMD_TFTPPUT
 	net_set_icmp_handler(icmp_handler);
@@ -959,7 +993,7 @@ void tftp_start_server(void)
 
 	puts("Loading: *\b");
 
-	timeout_count_max = tftp_timeout_count_max;
+	timeout_count_max = CONFIG_NET_RETRY_COUNT * 2;
 	timeout_count = 0;
 	timeout_ms = TIMEOUT;
 	net_set_timeout_handler(timeout_ms, tftp_timeout_handler);

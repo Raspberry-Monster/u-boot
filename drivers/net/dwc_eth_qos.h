@@ -283,6 +283,7 @@ struct eqos_priv {
 	struct clk clk_ck;
 	struct clk clk_slave_bus;
 	struct mii_dev *mii;
+	bool mii_owner;
 	struct phy_device *phy;
 	ofnode phy_of_node;
 	u32 max_speed;
@@ -319,3 +320,4 @@ extern struct eqos_config eqos_jh7110_config;
 extern struct eqos_config eqos_adi_config;
 extern struct eqos_config eqos_mtk_config;
 extern struct eqos_config eqos_sunxi_config;
+extern struct eqos_config eqos_spacemit_config;

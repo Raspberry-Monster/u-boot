@@ -702,33 +702,16 @@ static int eqos_start(struct udevice *dev)
 	eqos->reg_access_ok = true;
 
 	/*
-	 * Assert the SWR first, the actually reset the MAC and to latch in
-	 * e.g. i.MX8M Plus GPR[1] content, which selects interface mode.
+	 * Bring the PHY up before triggering the DMA soft reset: on SoCs
+	 * where the RGMII RX clock is sourced by the PHY (e.g. Rockchip,
+	 * with PHYs that need a vendor init to start their clock, like the
+	 * Maxio MAE0621A), DMA_MODE_SWR cannot complete until the PHY runs.
 	 */
-	setbits_le32(&eqos->dma_regs->mode, EQOS_DMA_MODE_SWR);
-
-	if (eqos->config->ops->eqos_fix_soc_reset)
-		eqos->config->ops->eqos_fix_soc_reset(dev);
-
-	ret = wait_for_bit_le32(&eqos->dma_regs->mode,
-				EQOS_DMA_MODE_SWR, false,
-				eqos->config->swr_wait, false);
-	if (ret) {
-		pr_err("EQOS_DMA_MODE_SWR stuck\n");
-		goto err_stop_resets;
-	}
 
 	ret = eqos->config->ops->eqos_calibrate_pads(dev);
 	if (ret < 0) {
 		pr_err("eqos_calibrate_pads() failed: %d\n", ret);
 		goto err_stop_resets;
-	}
-
-	if (eqos->config->ops->eqos_get_tick_clk_rate) {
-		rate = eqos->config->ops->eqos_get_tick_clk_rate(dev);
-
-		val = (rate / 1000000) - 1;
-		writel(val, &eqos->mac_regs->us_tic_counter);
 	}
 
 	/*
@@ -784,6 +767,32 @@ static int eqos_start(struct udevice *dev)
 		pr_err("No link\n");
 		ret = -EAGAIN;
 		goto err_shutdown_phy;
+	}
+
+	/*
+	 * Assert the SWR first, the actually reset the MAC and to latch in
+	 * e.g. i.MX8M Plus GPR[1] content, which selects interface mode.
+	 * The PHY is running by now, so its RX clock keeps the MAC clock
+	 * domains alive and the reset can complete.
+	 */
+	setbits_le32(&eqos->dma_regs->mode, EQOS_DMA_MODE_SWR);
+
+	if (eqos->config->ops->eqos_fix_soc_reset)
+		eqos->config->ops->eqos_fix_soc_reset(dev);
+
+	ret = wait_for_bit_le32(&eqos->dma_regs->mode,
+				EQOS_DMA_MODE_SWR, false,
+				eqos->config->swr_wait, false);
+	if (ret) {
+		pr_err("EQOS_DMA_MODE_SWR stuck\n");
+		goto err_shutdown_phy;
+	}
+
+	if (eqos->config->ops->eqos_get_tick_clk_rate) {
+		rate = eqos->config->ops->eqos_get_tick_clk_rate(dev);
+
+		val = (rate / 1000000) - 1;
+		writel(val, &eqos->mac_regs->us_tic_counter);
 	}
 
 	ret = eqos_adjust_link(dev);
@@ -1416,7 +1425,7 @@ static fdt_addr_t eqos_get_base_addr_common(struct udevice *dev, fdt_addr_t addr
 	struct eqos_priv *eqos = dev_get_priv(dev);
 
 	if (addr == FDT_ADDR_T_NONE) {
-#if CONFIG_IS_ENABLED(FDT_64BIT)
+#if IS_ENABLED(CONFIG_FDT_64BIT)
 		dev_err(dev, "addr=0x%llx is invalid.\n", addr);
 #else
 		dev_err(dev, "addr=0x%x is invalid.\n", addr);
@@ -1495,6 +1504,7 @@ static int eqos_probe(struct udevice *dev)
 			ret = -ENOMEM;
 			goto err_stop_clks;
 		}
+		eqos->mii_owner = true;
 		eqos->mii->read = eqos_mdio_read;
 		eqos->mii->write = eqos_mdio_write;
 		eqos->mii->priv = eqos;
@@ -1533,8 +1543,10 @@ static int eqos_remove(struct udevice *dev)
 
 	debug("%s(dev=%p):\n", __func__, dev);
 
-	mdio_unregister(eqos->mii);
-	mdio_free(eqos->mii);
+	if (eqos->mii_owner) {
+		mdio_unregister(eqos->mii);
+		mdio_free(eqos->mii);
+	}
 	eqos->config->ops->eqos_stop_clks(dev);
 	eqos->config->ops->eqos_remove_resources(dev);
 
@@ -1664,11 +1676,21 @@ static const struct udevice_id eqos_ids[] = {
 		.compatible = "mediatek,mt8189-gmac",
 		.data = (ulong)&eqos_mtk_config
 	},
+	{
+		.compatible = "mediatek,mt8366-gmac",
+		.data = (ulong)&eqos_mtk_config
+	},
 #endif
 #if IS_ENABLED(CONFIG_DWC_ETH_QOS_SUNXI)
 	{
 		.compatible = "allwinner,sun55i-a523-gmac200",
 		.data = (ulong)&eqos_sunxi_config
+	},
+#endif
+#if IS_ENABLED(CONFIG_DWC_ETH_QOS_SPACEMIT)
+	{
+		.compatible = "spacemit,k3-dwmac",
+		.data = (ulong)&eqos_spacemit_config
 	},
 #endif
 	{ }
