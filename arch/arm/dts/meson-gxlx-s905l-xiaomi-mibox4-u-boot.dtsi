@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/*
+ * Copyright (c) 2026 Yu-Chia Kan.
+ * Author: Yu-Chia Kan <mail@raspberrykan.dev>
+ */
+
+#include "meson-gxl-u-boot.dtsi"
+
+/ {
+    aliases {
+        /* Mi Box 4: eMMC first, WiFi SDIO second */
+        mmc0 = &sd_emmc_c;
+        mmc1 = &sd_emmc_a;
+        /delete-property/ mmc2;
+    };
+};
